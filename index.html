@@ -6,7 +6,7 @@
 <title>班級榮譽積分看板</title>
 <script type="module">
 import { initializeApp }  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getDatabase, ref, set, get, onValue, push, serverTimestamp }
+import { getDatabase, ref, set, get, onValue, push, update, serverTimestamp }
                           from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
 
 const firebaseConfig = {
@@ -25,7 +25,7 @@ const db  = getDatabase(app);
 
 // ── 狀態 ──
 let students = {}, rewards = [], isTeacher = false, editingId = null;
-let maxScore = 0, _histRecs = [];
+let maxScore = 0, _histRecs = [], _rendered = false, _sig = '', selMode = false, sel = new Set();
 
 const DEFAULT_REWARDS = [
   {id:'r1', name:'自選座位搭檔',   cost:20, emoji:'✏️',  stock:-1},
@@ -52,8 +52,10 @@ function setStatus(ok) {
 
 function initDB() {
   onValue(ref(db,'students'), snap => {
-    students = snap.val() || {};
+    const incoming = snap.val() || {};
     setStatus(true);
+    if (JSON.stringify(incoming) === JSON.stringify(students) && _rendered) return;
+    students = incoming;
     renderBoard();
     document.getElementById('total-count').textContent = Object.keys(students).length;
   }, () => setStatus(false));
@@ -79,6 +81,21 @@ function renderBoard() {
     return sa!==sb ? sa-sb : ia.localeCompare(ib);
   });
   cont.style.gridTemplateColumns = 'repeat(6,1fr)';
+  const sig = JSON.stringify([isTeacher, selMode, search, sorted.map(([id,s])=>[id,s.name,s.seatNo])]);
+  if (_rendered && sig === _sig && sorted.length) {
+    // 結構未變：只就地更新分數與星星，不重建、不播動畫
+    sorted.forEach(([id,s])=>{
+      const c = document.getElementById(`cc-${id}`); if(!c) return;
+      const sc = c.querySelector('.score'); if(sc && sc.textContent!=String(s.score)) sc.textContent = s.score;
+      const stars = '⭐'.repeat(Math.min(Math.floor(s.score/10),5));
+      let st = c.querySelector('.stars');
+      if (stars) { if(!st){ st=document.createElement('div'); st.className='stars'; c.querySelector('.score-wrap').after(st);} if(st.textContent!==stars) st.textContent=stars; }
+      else if (st) st.remove();
+    });
+    return;
+  }
+  const animate = !_rendered;
+  _sig = sig; _rendered = true;
   cont.innerHTML = '';
   if (!sorted.length) {
     cont.style.gridTemplateColumns='1fr';
@@ -90,8 +107,9 @@ function renderBoard() {
     const sn    = s.seatNo!=null?s.seatNo:idx+1;
     const stars = '⭐'.repeat(Math.min(Math.floor(s.score/10),5));
     const card  = document.createElement('div');
-    card.className='student-card'; card.id=`cc-${id}`;
-    card.style.animationDelay=`${idx*.04}s`;
+    card.className='student-card'+(sel.has(id)?' selected':''); card.id=`cc-${id}`;
+    card.onclick=()=>{ if(selMode) toggleSel(id); };
+    if (animate) { card.classList.add('enter'); card.style.animationDelay=`${idx*.03}s`; }
     card.innerHTML=`
       <div class="seat-no">No.${sn}</div>
       <div class="name">${s.name}</div>
@@ -109,14 +127,63 @@ function renderBoard() {
 
 // ── 加減分 ──
 window.quickAdd = async function(id,delta){
-  const s=students[id];
+  const s=students[id]; if(!s) return;
   const newSc=Math.max(0,(s.score||0)+delta);
   students[id]={...s,score:newSc};
   const el=document.querySelector(`#cc-${id} .score`);
   if(el) el.textContent=newSc;
-  await saveStudent(id,{...s,score:newSc});
-  await logHist({studentId:id,name:s.name,delta,reason:delta>0?'快速加分':'快速扣分'});
   toast(`${s.name} ${delta>0?'＋':''}${delta} 分 → ${newSc} 分`);
+  saveStudent(id,{...s,score:newSc}).catch(()=>toast('儲存失敗，請檢查網路','error'));
+  logHist({studentId:id,name:s.name,delta,reason:delta>0?'快速加分':'快速扣分'}).catch(()=>{});
+};
+
+// ── 全班／多選加分 ──
+async function applyDelta(ids, delta, reason, label){
+  const upd = {}, logs = [];
+  ids.forEach(id=>{
+    const s = students[id]; if(!s) return;
+    const n = Math.max(0,(s.score||0)+delta);
+    students[id] = {...s, score:n};
+    upd[`students/${id}/score`] = n;
+    logs.push({studentId:id,name:s.name,delta,reason});
+    const el = document.querySelector(`#cc-${id} .score`); if(el) el.textContent = n;
+  });
+  if(!logs.length) return;
+  renderBoard();
+  toast(`${label} ${delta>0?'＋':''}${delta} 分`);
+  try { await update(ref(db), upd); logs.forEach(r=>logHist(r).catch(()=>{})); }
+  catch(e){ toast('儲存失敗，請檢查網路','error'); }
+}
+window.classAdd = function(delta){
+  const ids = Object.keys(students);
+  if(!ids.length){ toast('目前沒有學生資料','error'); return; }
+  if(!confirm(`確定全班 ${ids.length} 人都 ＋${delta} 分嗎？`)) return;
+  applyDelta(ids, delta, '全班加分', `全班 ${ids.length} 人`);
+};
+window.toggleSelMode = function(){
+  selMode = !selMode; sel.clear();
+  document.body.classList.toggle('sel-mode', selMode);
+  document.getElementById('sel-tools').style.display = selMode?'flex':'none';
+  document.getElementById('btn-selmode').textContent = selMode?'✖ 結束多選':'☑ 多選加分（小組）';
+  updSelCount(); renderBoard();
+};
+function updSelCount(){ document.getElementById('sel-count').textContent = `已選 ${sel.size} 人`; }
+function toggleSel(id){
+  sel.has(id)?sel.delete(id):sel.add(id);
+  const c=document.getElementById(`cc-${id}`); if(c) c.classList.toggle('selected', sel.has(id));
+  updSelCount();
+}
+window.selAll = function(){
+  Object.keys(students).forEach(id=>sel.add(id));
+  document.querySelectorAll('.student-card').forEach(c=>c.classList.add('selected')); updSelCount();
+};
+window.selClear = function(){
+  sel.clear(); document.querySelectorAll('.student-card.selected').forEach(c=>c.classList.remove('selected')); updSelCount();
+};
+window.bulkApply = function(delta){
+  if(!sel.size){ toast('請先點選學生','error'); return; }
+  applyDelta([...sel], delta, '小組加分', `${sel.size} 人`);
+  selClear();
 };
 
 // ── 編輯 ──
@@ -382,7 +449,12 @@ header{background:linear-gradient(135deg,#6366f1,#8b5cf6);padding:16px 24px;disp
 .search-bar input{width:100%;max-width:380px;padding:9px 14px;border:1.5px solid #c7d2fe;border-radius:20px;font-size:15px;outline:none}
 .search-bar input:focus{border-color:#6366f1}
 #board{padding:16px 20px;display:grid;gap:12px}
-.student-card{background:#fff;border-radius:16px;padding:14px 12px;display:flex;flex-direction:column;align-items:center;gap:5px;box-shadow:0 2px 8px rgba(0,0,0,.07);animation:cardIn .3s ease both}
+.student-card{background:#fff;border-radius:16px;padding:14px 12px;display:flex;flex-direction:column;align-items:center;gap:5px;box-shadow:0 2px 8px rgba(0,0,0,.07)}
+.bulk-bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 20px;background:#eef2ff;border-bottom:1px solid #e2e8f0}
+.sel-mode .teacher-actions{display:none}
+.sel-mode .student-card{cursor:pointer}
+.student-card.selected{outline:4px solid #6366f1;background:#eef2ff}
+.student-card.enter{animation:cardIn .3s ease both}
 @keyframes cardIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
 .seat-no{font-size:11px;font-weight:bold;color:#94a3b8;background:#f1f5f9;border-radius:20px;padding:2px 8px;align-self:flex-start}
 .name{font-size:24px;font-weight:bold;color:#1e293b;text-align:center;word-break:break-all}
@@ -450,6 +522,19 @@ header{background:linear-gradient(135deg,#6366f1,#8b5cf6);padding:16px 24px;disp
 </div>
 
 <div class="search-bar"><input id="search-input" placeholder="🔍 搜尋學生姓名…"></div>
+<div class="bulk-bar" id="bulk-bar">
+  <button class="tb-btn" style="background:#059669" onclick="classAdd(1)">🎉 全班 ＋1</button>
+  <button class="tb-btn" style="background:#6366f1" id="btn-selmode" onclick="toggleSelMode()">☑ 多選加分（小組）</button>
+  <span id="sel-tools" style="display:none;align-items:center;gap:6px;flex-wrap:wrap">
+    <b id="sel-count" style="color:#4338ca">已選 0 人</b>
+    <button class="tb-btn" style="background:#64748b" onclick="selAll()">全選</button>
+    <button class="tb-btn" style="background:#64748b" onclick="selClear()">清除</button>
+    <button class="tb-btn" style="background:#059669" onclick="bulkApply(1)">＋1</button>
+    <button class="tb-btn" style="background:#10b981" onclick="bulkApply(2)">＋2</button>
+    <button class="tb-btn" style="background:#10b981" onclick="bulkApply(5)">＋5</button>
+    <button class="tb-btn" style="background:#dc2626" onclick="bulkApply(-1)">－1</button>
+  </span>
+</div>
 <div id="board"></div>
 
 <div style="padding:14px 20px 4px;display:flex;align-items:center;justify-content:space-between">
