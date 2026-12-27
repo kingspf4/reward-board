@@ -62,9 +62,9 @@ function initDB() {
 
   onValue(ref(db,'rewards'), snap => {
     const data = snap.val();
-    if (data) { rewards = Object.values(data); }
+    if (data) { rewards = Object.entries(data).map(([id,r])=>({...r,id})); }
     else { rewards = DEFAULT_REWARDS; DEFAULT_REWARDS.forEach(r=>set(ref(db,`rewards/${r.id}`),r)); }
-    renderShop();
+    renderShopAndManage();
   });
 }
 
@@ -270,7 +270,8 @@ function renderShop(){
       <div class="reward-cost">🌟 ${r.cost} 分</div>
       ${r.stock>=0?`<div class="reward-stock">剩餘：${r.stock}</div>`:''}
       ${sold?'<div class="reward-sold">已兌完</div>':''}
-      ${isTeacher&&!sold?`<button class="mbtn mbtn-ok" style="margin-top:8px;width:100%;font-size:13px" onclick="openRedeem('${r.id}')">為學生兌換</button>`:''}`;
+      ${isTeacher&&!sold?`<button class="mbtn mbtn-ok" style="margin-top:8px;width:100%;font-size:13px" onclick="openRedeem('${r.id}')">為學生兌換</button>`:''}
+      ${isTeacher&&sold?`<button class="mbtn" style="margin-top:8px;width:100%;font-size:13px;background:#fee2e2;color:#991b1b" onclick="deleteReward('${r.id}')">🗑️ 刪除</button>`:''}`;
     grid.appendChild(card);
   });
   const mb=document.getElementById('btn-manage-rewards');
@@ -313,8 +314,10 @@ window.addReward = async function(){
   toast(`已新增獎品：${name}`);
 };
 window.deleteReward = async function(id){
-  if(!confirm('確定刪除這個獎品？')) return;
-  await set(ref(db,`rewards/${id}`),null); toast('已刪除獎品');
+  const r=rewards.find(x=>x.id===id);
+  if(!confirm(`確定刪除獎品「${r?.name||''}」嗎？`)) return;
+  try { await set(ref(db,`rewards/${id}`),null); toast('已刪除獎品'); }
+  catch(e){ toast('刪除失敗，請檢查網路或資料庫權限','error'); }
 };
 
 // ── 商店管理清單 ──
